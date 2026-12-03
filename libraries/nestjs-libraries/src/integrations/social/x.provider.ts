@@ -503,7 +503,10 @@ export class XProvider extends SocialAbstract implements SocialProvider {
                     '',
                 }
               : {}),
-            text: post.message,
+            text: this.prepareText(
+              post.message,
+              postDetails?.[0]?.settings
+            ),
             ...(media_ids.length ? { media: { media_ids } } : {}),
             ...(ids.length
               ? { reply: { in_reply_to_tweet_id: ids[ids.length - 1].postId } }
@@ -523,10 +526,13 @@ export class XProvider extends SocialAbstract implements SocialProvider {
         await this.runInConcurrent(async () =>
           client.v2.tweet({
             text:
-              stripHtmlValidation(
-                'normal',
-                postDetails?.[0]?.settings?.thread_finisher!,
-                true
+              this.prepareText(
+                stripHtmlValidation(
+                  'normal',
+                  postDetails?.[0]?.settings?.thread_finisher!,
+                  true
+                ),
+                postDetails?.[0]?.settings
               ) +
               '\n' +
               ids[0].releaseURL,
@@ -674,6 +680,22 @@ export class XProvider extends SocialAbstract implements SocialProvider {
       accessToken: accessTokenSplit,
       accessSecret: accessSecretSplit,
     });
+  }
+
+  // Removes http(s):// and www. links from the text unless the post opts out
+  // with strip_links: false. The release link added for thread finishers is
+  // appended after this, so it is never removed.
+  private prepareText(text: string, settings?: { strip_links?: boolean }) {
+    if (settings?.strip_links === false) {
+      return text;
+    }
+
+    return text
+      .replace(/(?:https?:\/\/|www\.)[^\s]*[^\s.,!?;:)\]"']/gi, '')
+      .replace(/[ \t]{2,}/g, ' ')
+      .replace(/ +([.,!?;:])/g, '$1')
+      .replace(/[ \t]+$/gm, '')
+      .trim();
   }
 
   private async uploadMediaV2(
