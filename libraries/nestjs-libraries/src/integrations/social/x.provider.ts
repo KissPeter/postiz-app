@@ -707,6 +707,11 @@ export class XProvider extends SocialAbstract implements SocialProvider {
   ): Promise<string> {
     const isVideo = mimeType.startsWith('video/');
     const isGif = mimeType === 'image/gif';
+    if (isVideo) {
+      // Single-request uploads are capped at 16 MB; videos use the chunked flow.
+      return this.uploadVideoChunked(bearer, buffer, mimeType, path);
+    }
+
     const form = new FormData();
     form.append('media', new Blob([new Uint8Array(buffer)], { type: mimeType }), path.split('/').pop() || 'media');
     form.append('media_type', mimeType);
@@ -726,6 +731,87 @@ export class XProvider extends SocialAbstract implements SocialProvider {
     }
 
     return body.data.id;
+  }
+
+  // Chunked v2 upload: initialize (JSON), append (multipart, 4 MB segments), finalize,
+  // then poll STATUS while X is still processing the video.
+  private async uploadVideoChunked(
+    bearer: string,
+    buffer: Buffer,
+    mimeType: string,
+    path: string
+  ): Promise<string> {
+    const base = 'https://api.x.com/2/media/upload';
+    const auth = { Authorization: `Bearer ${bearer}` };
+    const CHUNK = 4 * 1024 * 1024;
+
+    const initRes = await this.fetch(`${base}/initialize`, {
+      method: 'POST',
+      headers: { ...auth, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        media_type: mimeType,
+        total_bytes: buffer.length,
+        media_category: 'tweet_video',
+      }),
+    });
+    const init = await initRes.json();
+    const mediaId: string | undefined = init?.data?.id;
+    if (!initRes.ok || !mediaId) {
+      throw new Error(`X video upload init failed: ${JSON.stringify(init)}`);
+    }
+
+    const name = path.split('/').pop() || 'media';
+    for (let i = 0, index = 0; i < buffer.length; i += CHUNK, index++) {
+      const chunk = buffer.subarray(i, Math.min(i + CHUNK, buffer.length));
+      const form = new FormData();
+      form.append('segment_index', String(index));
+      form.append('media', new Blob([new Uint8Array(chunk)], { type: mimeType }), name);
+      const appendRes = await this.fetch(`${base}/${mediaId}/append`, {
+        method: 'POST',
+        headers: auth,
+        body: form,
+      });
+      if (!appendRes.ok) {
+        throw new Error(
+          `X video upload append ${index} failed: ${appendRes.status} ${await appendRes.text()}`
+        );
+      }
+    }
+
+    const finRes = await this.fetch(`${base}/${mediaId}/finalize`, {
+      method: 'POST',
+      headers: auth,
+    });
+    const fin = await finRes.json();
+    if (!finRes.ok) {
+      throw new Error(`X video upload finalize failed: ${JSON.stringify(fin)}`);
+    }
+
+    let info = fin?.data?.processing_info;
+    for (let attempt = 0; info && attempt < 60; attempt++) {
+      if (info.state === 'succeeded') {
+        break;
+      }
+      if (info.state === 'failed') {
+        throw new Error(`X video processing failed: ${JSON.stringify(info)}`);
+      }
+      await new Promise((r) => setTimeout(r, (info.check_after_secs || 5) * 1000));
+      const statusRes = await this.fetch(
+        `${base}?command=STATUS&media_id=${mediaId}`,
+        { method: 'GET', headers: auth }
+      );
+      const status = await statusRes.json();
+      if (!statusRes.ok) {
+        throw new Error(`X video status failed: ${JSON.stringify(status)}`);
+      }
+      // STATUS returns the processing fields at the top level (not under data).
+      info = status?.data?.processing_info ?? (status?.state ? status : undefined);
+    }
+    if (info && info.state !== 'succeeded') {
+      throw new Error(`X video processing did not finish: ${JSON.stringify(info)}`);
+    }
+
+    return mediaId;
   }
 
   private getCallbackUrl() {
