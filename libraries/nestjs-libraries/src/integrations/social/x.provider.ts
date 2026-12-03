@@ -411,6 +411,7 @@ export class XProvider extends SocialAbstract implements SocialProvider {
       active_thread_finisher: boolean;
       thread_finisher: string;
       community?: string;
+      strip_links?: boolean;
       who_can_reply_post:
         | 'everyone'
         | 'following'
