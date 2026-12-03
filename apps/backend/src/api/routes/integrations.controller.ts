@@ -196,7 +196,9 @@ export class IntegrationsController {
   async getIntegrationUrl(
     @Param('integration') integration: string,
     @Query('refresh') refresh: string,
-    @Query('externalUrl') externalUrl: string
+    @Query('externalUrl') externalUrl: string,
+    @Query('authMode') authMode: string,
+    @GetOrgFromRequest() org: Organization
   ) {
     if (
       !this._integrationManager
@@ -221,8 +223,29 @@ export class IntegrationsController {
           }
         : undefined;
 
+      // Reconnecting an existing channel keeps the auth mode it was created with
+      // (e.g. X OAuth 2.0), unless the caller picks one explicitly.
+      const selectableAuthProvider =
+        this._integrationManager.getSelectableAuthProvider(integration);
+      const previousIntegration =
+        selectableAuthProvider?.getAuthMode && refresh
+          ? (await this._integrationService.getIntegrationsList(org.id)).find(
+              (item) => item.internalId === refresh
+            )
+          : undefined;
+      const resolvedAuthMode =
+        authMode ||
+        (previousIntegration
+          ? selectableAuthProvider?.getAuthMode?.(previousIntegration)
+          : undefined);
+
       const { codeVerifier, state, url } =
-        await integrationProvider.generateAuthUrl(getExternalUrl);
+        selectableAuthProvider && resolvedAuthMode
+          ? await selectableAuthProvider.generateAuthUrlForMode(
+              resolvedAuthMode,
+              getExternalUrl
+            )
+          : await integrationProvider.generateAuthUrl(getExternalUrl);
 
       if (refresh) {
         await ioRedis.set(`refresh:${state}`, refresh, 'EX', 300);

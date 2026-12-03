@@ -22,7 +22,9 @@ export const ContinueIntegration: FC<{
     (async () => {
       const timezone = String(dayjs.tz().utcOffset());
       const modifiedParams = { ...searchParams };
-      if (provider === 'x') {
+      // OAuth 1.0a callbacks carry oauth_token/oauth_verifier; OAuth 2.0 callbacks
+      // carry code/state and go through the generic branch below.
+      if (provider === 'x' && searchParams.oauth_token) {
         Object.assign(modifiedParams, {
           state: searchParams.oauth_token || '',
           code: searchParams.oauth_verifier || '',

@@ -3,6 +3,10 @@ import 'reflect-metadata';
 import { Injectable } from '@nestjs/common';
 import { XProvider } from '@gitroom/nestjs-libraries/integrations/social/x.provider';
 import { SocialProvider } from '@gitroom/nestjs-libraries/integrations/social/social.integrations.interface';
+import {
+  CapableSocialProvider,
+  supportsSelectableAuth,
+} from '@gitroom/nestjs-libraries/integrations/provider.capabilities';
 import { LinkedinProvider } from '@gitroom/nestjs-libraries/integrations/social/linkedin.provider';
 import { RedditProvider } from '@gitroom/nestjs-libraries/integrations/social/reddit.provider';
 import { DevToProvider } from '@gitroom/nestjs-libraries/integrations/social/dev.to.provider';
@@ -66,15 +70,21 @@ export class IntegrationManager {
   async getAllIntegrations() {
     return {
       social: await Promise.all(
-        socialIntegrationList.map(async (p) => ({
-          name: p.name,
-          identifier: p.identifier,
-          toolTip: p.toolTip,
-          editor: p.editor,
-          isExternal: !!p.externalUrl,
-          isWeb3: !!p.isWeb3,
-          ...(p.customFields ? { customFields: await p.customFields() } : {}),
-        }))
+        socialIntegrationList.map(async (p) => {
+          const provider = p as CapableSocialProvider;
+          return {
+            name: p.name,
+            identifier: p.identifier,
+            toolTip: p.toolTip,
+            editor: p.editor,
+            isExternal: !!p.externalUrl,
+            isWeb3: !!p.isWeb3,
+            ...(p.customFields ? { customFields: await p.customFields() } : {}),
+            ...(supportsSelectableAuth(provider)
+              ? { authOptions: provider.authOptions }
+              : {}),
+          };
+        })
       ),
       article: [] as any[],
     };
@@ -176,5 +186,12 @@ export class IntegrationManager {
   }
   getSocialIntegration(integration: string): SocialProvider {
     return socialIntegrationList.find((i) => i.identifier === integration)!;
+  }
+
+  getSelectableAuthProvider(integration: string) {
+    const provider = socialIntegrationList.find(
+      (item) => item.identifier === integration
+    ) as CapableSocialProvider | undefined;
+    return provider && supportsSelectableAuth(provider) ? provider : undefined;
   }
 }

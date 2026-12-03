@@ -10,6 +10,7 @@ import { useT } from '@gitroom/react/translation/get.transation.service.client';
 import { useSettings } from '@gitroom/frontend/components/launches/helpers/use.values';
 import { XDto } from '@gitroom/nestjs-libraries/dtos/posts/providers-settings/x.dto';
 import { Input } from '@gitroom/react/form/input';
+import { Checkbox } from '@gitroom/react/form/checkbox';
 
 const whoCanReply = [
   {
@@ -63,6 +64,17 @@ const SettingsComponent = () => {
           'Post to a community, URL (Ex: https://x.com/i/communities/1493446837214187523)'
         }
         {...register('community')}
+      />
+
+      <Checkbox
+        variant="hollow"
+        label={t(
+          'x_strip_links',
+          'Remove links from this post (cheaper on X)'
+        )}
+        {...register('strip_links', {
+          value: true,
+        })}
       />
 
       <ThreadFinisher />

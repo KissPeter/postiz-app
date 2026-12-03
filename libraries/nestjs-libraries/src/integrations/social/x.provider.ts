@@ -19,6 +19,18 @@ import { uniqBy } from 'lodash';
 import { stripHtmlValidation } from '@gitroom/helpers/utils/strip.html.validation';
 import { XDto } from '@gitroom/nestjs-libraries/dtos/posts/providers-settings/x.dto';
 import { Rules } from '@gitroom/nestjs-libraries/chat/rules.description.decorator';
+import { ProviderAuthOption } from '@gitroom/nestjs-libraries/integrations/provider.capabilities';
+
+// OAuth 2.0 tokens are stored with this prefix so the auth mode can be told
+// apart from legacy OAuth 1.0a tokens ("token:secret") without a schema change.
+const X_OAUTH2_PREFIX = 'oauth2:';
+const X_OAUTH2_SCOPES = [
+  'tweet.read',
+  'tweet.write',
+  'users.read',
+  'media.write',
+  'offline.access',
+] as const;
 
 @Rules(
   'X can have maximum 4 pictures, or maximum one video, it can also be without attachments'
@@ -34,6 +46,28 @@ export class XProvider extends SocialAbstract implements SocialProvider {
 
   editor = 'normal' as const;
   dto = XDto;
+
+  // OAuth 2.0 is the only way to connect X. OAuth 1.0a is not offered for new
+  // or reconnected channels; existing OAuth 1.0a tokens are still read by getClient.
+  get authOptions(): ProviderAuthOption[] {
+    const oauth2: ProviderAuthOption = {
+      id: 'oauth2',
+      title: 'OAuth 2.0',
+      description:
+        'Connect with OAuth 2.0 for publishing and refreshable access.',
+      capabilities: ['publishing', 'analytics'],
+      recommended: true,
+    };
+
+    return process.env.X_CLIENT_ID && process.env.X_CLIENT_SECRET
+      ? [oauth2]
+      : [];
+  }
+
+  // Reconnecting a legacy OAuth 1.0a channel upgrades it to OAuth 2.0.
+  getAuthMode(_integration: Integration) {
+    return 'oauth2';
+  }
 
   maxLength(isTwitterPremium: boolean) {
     return isTwitterPremium ? 4000 : 200;
@@ -103,13 +137,7 @@ export class XProvider extends SocialAbstract implements SocialProvider {
   ) {
     // @ts-ignore
     // eslint-disable-next-line prefer-rest-params
-    const [accessTokenSplit, accessSecretSplit] = integration.token.split(':');
-    const client = new TwitterApi({
-      appKey: process.env.X_API_KEY!,
-      appSecret: process.env.X_API_SECRET!,
-      accessToken: accessTokenSplit,
-      accessSecret: accessSecretSplit,
-    });
+    const client = await this.getClient(integration.token);
 
     if (
       (await client.v2.tweetLikedBy(id)).meta.result_count >=
@@ -136,13 +164,7 @@ export class XProvider extends SocialAbstract implements SocialProvider {
     postId: string,
     information: any
   ) {
-    const [accessTokenSplit, accessSecretSplit] = integration.token.split(':');
-    const client = new TwitterApi({
-      appKey: process.env.X_API_KEY!,
-      appSecret: process.env.X_API_SECRET!,
-      accessToken: accessTokenSplit,
-      accessSecret: accessSecretSplit,
-    });
+    const client = await this.getClient(integration.token);
 
     const {
       data: { id },
@@ -187,13 +209,7 @@ export class XProvider extends SocialAbstract implements SocialProvider {
   ) {
     // @ts-ignore
     // eslint-disable-next-line prefer-rest-params
-    const [accessTokenSplit, accessSecretSplit] = integration.token.split(':');
-    const client = new TwitterApi({
-      appKey: process.env.X_API_KEY!,
-      appSecret: process.env.X_API_SECRET!,
-      accessToken: accessTokenSplit,
-      accessSecret: accessSecretSplit,
-    });
+    const client = await this.getClient(integration.token);
 
     if (
       (await client.v2.tweetLikedBy(id)).meta.result_count >=
@@ -211,42 +227,139 @@ export class XProvider extends SocialAbstract implements SocialProvider {
     return false;
   }
 
-  async refreshToken(): Promise<AuthTokenDetails> {
+  async refreshToken(refreshToken: string): Promise<AuthTokenDetails> {
+    // Legacy OAuth 1.0a tokens never expire and have no refresh token.
+    if (!refreshToken?.startsWith(X_OAUTH2_PREFIX)) {
+      return {
+        id: '',
+        name: '',
+        accessToken: '',
+        refreshToken: '',
+        expiresIn: 0,
+        picture: '',
+        username: '',
+      };
+    }
+
+    const startingClient = new TwitterApi({
+      clientId: process.env.X_CLIENT_ID!,
+      clientSecret: process.env.X_CLIENT_SECRET!,
+    });
+    const {
+      accessToken,
+      refreshToken: nextRefreshToken,
+      expiresIn,
+      client,
+      scope,
+    } = await startingClient.refreshOAuth2Token(
+      refreshToken.slice(X_OAUTH2_PREFIX.length)
+    );
+    this.checkScopes([...X_OAUTH2_SCOPES], scope);
+    const {
+      data: { username, profile_image_url, name, id },
+    } = await client.v2.me({
+      'user.fields': ['username', 'profile_image_url', 'name'],
+    });
+
     return {
-      id: '',
-      name: '',
-      accessToken: '',
-      refreshToken: '',
-      expiresIn: 0,
-      picture: '',
-      username: '',
+      id: String(id),
+      name,
+      accessToken: X_OAUTH2_PREFIX + accessToken,
+      // X rotates refresh tokens; keep the old one only if none was returned.
+      refreshToken:
+        X_OAUTH2_PREFIX +
+        (nextRefreshToken || refreshToken.slice(X_OAUTH2_PREFIX.length)),
+      expiresIn,
+      picture: profile_image_url || '',
+      username,
     };
   }
 
   async generateAuthUrl() {
-    const client = new TwitterApi({
-      appKey: process.env.X_API_KEY!,
-      appSecret: process.env.X_API_SECRET!,
-    });
-    const { url, oauth_token, oauth_token_secret } =
-      await client.generateAuthLink(
-        (process.env.X_URL || process.env.FRONTEND_URL) +
-          `/integrations/social/x`,
+    return this.generateAuthUrlForMode('oauth2');
+  }
+
+  async generateAuthUrlForMode(authMode: string) {
+    const callbackUrl = this.getCallbackUrl();
+
+    if (authMode === 'oauth2') {
+      if (!process.env.X_CLIENT_ID || !process.env.X_CLIENT_SECRET) {
+        throw new Error('X OAuth 2.0 is not configured');
+      }
+
+      const client = new TwitterApi({
+        clientId: process.env.X_CLIENT_ID,
+        clientSecret: process.env.X_CLIENT_SECRET,
+      });
+      const { url, codeVerifier, state } = client.generateOAuth2AuthLink(
+        callbackUrl,
         {
-          authAccessType: 'write',
-          linkMode: 'authenticate',
-          forceLogin: false,
+          scope: [...X_OAUTH2_SCOPES],
         }
       );
-    return {
-      url,
-      codeVerifier: oauth_token + ':' + oauth_token_secret,
-      state: oauth_token,
-    };
+
+      return {
+        url,
+        state,
+        codeVerifier: X_OAUTH2_PREFIX + codeVerifier,
+      };
+    }
+
+    throw new Error('Unsupported X authentication mode');
   }
 
   async authenticate(params: { code: string; codeVerifier: string }) {
     const { code, codeVerifier } = params;
+
+    if (codeVerifier.startsWith(X_OAUTH2_PREFIX)) {
+      const startingClient = new TwitterApi({
+        clientId: process.env.X_CLIENT_ID!,
+        clientSecret: process.env.X_CLIENT_SECRET!,
+      });
+      const { accessToken, refreshToken, expiresIn, client, scope } =
+        await startingClient.loginWithOAuth2({
+          code,
+          codeVerifier: codeVerifier.slice(X_OAUTH2_PREFIX.length),
+          redirectUri: this.getCallbackUrl(),
+        });
+
+      this.checkScopes([...X_OAUTH2_SCOPES], scope);
+
+      if (!refreshToken) {
+        throw new Error('X did not return an OAuth 2.0 refresh token');
+      }
+
+      const {
+        data: { username, verified, profile_image_url, name, id },
+      } = await client.v2.me({
+        'user.fields': [
+          'username',
+          'verified',
+          'verified_type',
+          'profile_image_url',
+          'name',
+        ],
+      });
+
+      return {
+        id: String(id),
+        accessToken: X_OAUTH2_PREFIX + accessToken,
+        name,
+        refreshToken: X_OAUTH2_PREFIX + refreshToken,
+        expiresIn,
+        picture: profile_image_url || '',
+        username,
+        additionalSettings: [
+          {
+            title: 'Verified',
+            description: 'Is this a verified user? (Premium)',
+            type: 'checkbox' as const,
+            value: verified,
+          },
+        ],
+      };
+    }
+
     const [oauth_token, oauth_token_secret] = codeVerifier.split(':');
 
     const startingClient = new TwitterApi({
@@ -306,13 +419,7 @@ export class XProvider extends SocialAbstract implements SocialProvider {
         | 'verified';
     }>[]
   ): Promise<PostResponse[]> {
-    const [accessTokenSplit, accessSecretSplit] = accessToken.split(':');
-    const client = new TwitterApi({
-      appKey: process.env.X_API_KEY!,
-      appSecret: process.env.X_API_SECRET!,
-      accessToken: accessTokenSplit,
-      accessSecret: accessSecretSplit,
-    });
+    const client = await this.getClient(accessToken);
     const {
       data: { username },
     } = await this.runInConcurrent(async () =>
@@ -328,8 +435,8 @@ export class XProvider extends SocialAbstract implements SocialProvider {
           p?.media?.flatMap(async (m) => {
             return {
               id: await this.runInConcurrent(
-                async () =>
-                  client.v1.uploadMedia(
+                async () => {
+                  const buffer =
                     m.path.indexOf('mp4') > -1
                       ? Buffer.from(await readOrFetch(m.path))
                       : await sharp(await readOrFetch(m.path), {
@@ -339,11 +446,22 @@ export class XProvider extends SocialAbstract implements SocialProvider {
                             width: 1000,
                           })
                           .gif()
-                          .toBuffer(),
-                    {
-                      mimeType: lookup(m.path) || '',
-                    }
-                  ),
+                          .toBuffer();
+                  const mimeType = lookup(m.path) || '';
+
+                  // v1.1 media upload rejects OAuth 2.0 user tokens (403), so
+                  // OAuth 2.0 channels use the v2 endpoint instead.
+                  if (accessToken.startsWith(X_OAUTH2_PREFIX)) {
+                    return this.uploadMediaV2(
+                      accessToken.slice(X_OAUTH2_PREFIX.length),
+                      buffer,
+                      mimeType,
+                      m.path
+                    );
+                  }
+
+                  return client.v1.uploadMedia(buffer, { mimeType });
+                },
                 true
               ),
               postId: p.id,
@@ -385,7 +503,10 @@ export class XProvider extends SocialAbstract implements SocialProvider {
                     '',
                 }
               : {}),
-            text: post.message,
+            text: this.prepareText(
+              post.message,
+              postDetails?.[0]?.settings
+            ),
             ...(media_ids.length ? { media: { media_ids } } : {}),
             ...(ids.length
               ? { reply: { in_reply_to_tweet_id: ids[ids.length - 1].postId } }
@@ -405,10 +526,13 @@ export class XProvider extends SocialAbstract implements SocialProvider {
         await this.runInConcurrent(async () =>
           client.v2.tweet({
             text:
-              stripHtmlValidation(
-                'normal',
-                postDetails?.[0]?.settings?.thread_finisher!,
-                true
+              this.prepareText(
+                stripHtmlValidation(
+                  'normal',
+                  postDetails?.[0]?.settings?.thread_finisher!,
+                  true
+                ),
+                postDetails?.[0]?.settings
               ) +
               '\n' +
               ids[0].releaseURL,
@@ -470,13 +594,7 @@ export class XProvider extends SocialAbstract implements SocialProvider {
     const until = dayjs().endOf('day');
     const since = dayjs().subtract(date, 'day');
 
-    const [accessTokenSplit, accessSecretSplit] = accessToken.split(':');
-    const client = new TwitterApi({
-      appKey: process.env.X_API_KEY!,
-      appSecret: process.env.X_API_SECRET!,
-      accessToken: accessTokenSplit,
-      accessSecret: accessSecretSplit,
-    });
+    const client = await this.getClient(accessToken);
 
     try {
       const tweets = uniqBy(
@@ -548,14 +666,78 @@ export class XProvider extends SocialAbstract implements SocialProvider {
     return [];
   }
 
-  override async mention(token: string, d: { query: string }) {
-    const [accessTokenSplit, accessSecretSplit] = token.split(':');
-    const client = new TwitterApi({
+  // Legacy tokens are "accessToken:accessSecret" (OAuth 1.0a); OAuth 2.0 tokens
+  // carry the X_OAUTH2_PREFIX and are used as bearer tokens.
+  private async getClient(accessToken: string) {
+    if (accessToken.startsWith(X_OAUTH2_PREFIX)) {
+      return new TwitterApi(accessToken.slice(X_OAUTH2_PREFIX.length));
+    }
+
+    const [accessTokenSplit, accessSecretSplit] = accessToken.split(':');
+    return new TwitterApi({
       appKey: process.env.X_API_KEY!,
       appSecret: process.env.X_API_SECRET!,
       accessToken: accessTokenSplit,
       accessSecret: accessSecretSplit,
     });
+  }
+
+  // Removes http(s):// and www. links from the text unless the post opts out
+  // with strip_links: false. The release link added for thread finishers is
+  // appended after this, so it is never removed.
+  private prepareText(text: string, settings?: { strip_links?: boolean }) {
+    if (settings?.strip_links === false) {
+      return text;
+    }
+
+    return text
+      .replace(/(?:https?:\/\/|www\.)[^\s]*[^\s.,!?;:)\]"']/gi, '')
+      .replace(/[ \t]{2,}/g, ' ')
+      .replace(/ +([.,!?;:])/g, '$1')
+      .replace(/[ \t]+$/gm, '')
+      .trim();
+  }
+
+  private async uploadMediaV2(
+    bearer: string,
+    buffer: Buffer,
+    mimeType: string,
+    path: string
+  ): Promise<string> {
+    const isVideo = mimeType.startsWith('video/');
+    const isGif = mimeType === 'image/gif';
+    const form = new FormData();
+    form.append('media', new Blob([new Uint8Array(buffer)], { type: mimeType }), path.split('/').pop() || 'media');
+    form.append('media_type', mimeType);
+    form.append(
+      'media_category',
+      isVideo ? 'tweet_video' : isGif ? 'tweet_gif' : 'tweet_image'
+    );
+
+    const res = await this.fetch('https://api.x.com/2/media/upload', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${bearer}` },
+      body: form,
+    });
+    const body = await res.json();
+    if (!res.ok || !body?.data?.id) {
+      throw new Error(`X media upload failed: ${JSON.stringify(body)}`);
+    }
+
+    return body.data.id;
+  }
+
+  private getCallbackUrl() {
+    const baseUrl = process.env.X_URL || process.env.FRONTEND_URL;
+    if (!baseUrl) {
+      throw new Error('X callback URL is not configured');
+    }
+
+    return `${baseUrl.replace(/\/$/, '')}/integrations/social/x`;
+  }
+
+  override async mention(token: string, d: { query: string }) {
+    const client = await this.getClient(token);
 
     try {
       const data = await client.v2.userByUsername(d.query, {

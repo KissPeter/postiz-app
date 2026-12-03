@@ -1,7 +1,7 @@
 'use client';
 
 import { useModals } from '@gitroom/frontend/components/layout/new-modal';
-import React, { FC, useCallback, useEffect, useMemo } from 'react';
+import React, { FC, useCallback, useEffect, useMemo, useState } from 'react';
 import { useFetch } from '@gitroom/helpers/utils/custom.fetch';
 import { Input } from '@gitroom/react/form/input';
 import { FieldValues, FormProvider, useForm } from 'react-hook-form';
@@ -295,6 +295,68 @@ export const CustomVariables: FC<{
     </div>
   );
 };
+type ProviderAuthOption = {
+  id: string;
+  title: string;
+  description: string;
+  capabilities: string[];
+  recommended?: boolean;
+};
+
+// Shown when a channel type offers more than one way to connect (e.g. X OAuth 1.0a vs 2.0).
+const AuthModeModal: FC<{
+  options: ProviderAuthOption[];
+  onSelect: (authMode: string) => void;
+}> = ({ options, onSelect }) => {
+  const t = useT();
+  const [selected, setSelected] = useState(
+    options.find((option) => option.recommended)?.id || options[0].id
+  );
+
+  return (
+    <div className="flex flex-col gap-[16px] pt-[10px]">
+      <div className="flex flex-col gap-[8px]">
+        {options.map((option) => (
+          <label
+            key={option.id}
+            className={clsx(
+              'flex gap-[12px] border rounded-[6px] p-[14px] cursor-pointer',
+              selected === option.id
+                ? 'border-primary bg-primary/5'
+                : 'border-tableBorder bg-newTableHeader'
+            )}
+          >
+            <input
+              type="radio"
+              name="provider-auth-mode"
+              value={option.id}
+              checked={selected === option.id}
+              onChange={() => setSelected(option.id)}
+              className="mt-[3px]"
+            />
+            <span className="flex min-w-0 flex-1 flex-col gap-[4px]">
+              <span className="flex flex-wrap items-center gap-[8px] text-[14px] font-medium">
+                {option.title}
+                {option.recommended && (
+                  <span className="text-[11px] text-textColor/70">
+                    {t('recommended', 'Recommended')}
+                  </span>
+                )}
+              </span>
+              <span className="text-[13px] leading-[18px] text-textColor/70">
+                {option.description}
+              </span>
+            </span>
+          </label>
+        ))}
+      </div>
+      <Button type="button" onClick={() => onSelect(selected)}>
+        {t('continue', 'Continue')}
+      </Button>
+    </div>
+  );
+};
+
 export const AddProviderComponent: FC<{
   social: Array<{
     identifier: string;
@@ -308,6 +370,7 @@ export const AddProviderComponent: FC<{
       validation: string;
       type: 'text' | 'password';
     }>;
+    authOptions?: ProviderAuthOption[];
   }>;
   article: Array<{
     identifier: string;
@@ -332,9 +395,41 @@ export const AddProviderComponent: FC<{
           validation: string;
           defaultValue?: string;
           type: 'text' | 'password';
-        }>
+        }>,
+        authOptions?: ProviderAuthOption[],
+        authMode?: string
       ) =>
       async () => {
+        if (authOptions && authOptions.length > 1 && !authMode) {
+          modal.closeAll();
+          modal.openModal({
+            title: 'Choose how to connect',
+            withCloseButton: true,
+            classNames: {
+              modal: 'bg-transparent text-textColor',
+            },
+            children: (
+              <AuthModeModal
+                options={authOptions}
+                onSelect={(selectedMode: string) => {
+                  modal.closeAll();
+                  getSocialLink(
+                    identifier,
+                    isExternal,
+                    isWeb3,
+                    customFields,
+                    authOptions,
+                    selectedMode
+                  )();
+                }}
+              />
+            ),
+          });
+          return;
+        }
+
+        const resolvedAuthMode =
+          authMode || (authOptions?.length === 1 ? authOptions[0].id : '');
         const openWeb3 = async () => {
           const { component: Web3Providers } = web3List.find(
             (item) => item.identifier === identifier
@@ -360,11 +455,17 @@ export const AddProviderComponent: FC<{
           return;
         };
         const gotoIntegration = async (externalUrl?: string) => {
+          const query = [
+            externalUrl ? `externalUrl=${externalUrl}` : '',
+            resolvedAuthMode
+              ? `authMode=${encodeURIComponent(resolvedAuthMode)}`
+              : '',
+          ]
+            .filter(Boolean)
+            .join('&');
           const { url, err } = await (
             await fetch(
-              `/integrations/social/${identifier}${
-                externalUrl ? `?externalUrl=${externalUrl}` : ``
-              }`
+              `/integrations/social/${identifier}${query ? `?${query}` : ''}`
             )
           ).json();
           if (err) {
@@ -441,7 +542,8 @@ export const AddProviderComponent: FC<{
                 item.identifier,
                 item.isExternal,
                 item.isWeb3,
-                item.customFields
+                item.customFields,
+                item.authOptions
               )}
               {...(!!item.toolTip
                 ? {

@@ -1,4 +1,4 @@
-import { IsIn, IsOptional, Matches } from 'class-validator';
+import { IsBoolean, IsIn, IsOptional, Matches } from 'class-validator';
 
 export class XDto {
   @IsOptional()
@@ -15,4 +15,10 @@ export class XDto {
     | 'mentionedUsers'
     | 'subscribers'
     | 'verified';
+
+  // Links make X posts more expensive, so they are removed at post time unless
+  // this is explicitly false.
+  @IsOptional()
+  @IsBoolean()
+  strip_links?: boolean;
 }
